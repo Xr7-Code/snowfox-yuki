@@ -7,7 +7,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-Config cfg = { .model = 1 };
+Config cfg = { .model = 1, .stt = 1, .wake = "yuki" };
 
 static const char *home(void) { const char *h = getenv("HOME"); return h ? h : "/tmp"; }
 
@@ -48,10 +48,14 @@ void cfg_load(void) {
         else if (!strcmp(line, "api_url"))   set(cfg.api_url, sizeof cfg.api_url, v);
         else if (!strcmp(line, "api_model")) set(cfg.api_model, sizeof cfg.api_model, v);
         else if (!strcmp(line, "api_key"))   set(cfg.api_key, sizeof cfg.api_key, v);
+        else if (!strcmp(line, "voice"))     cfg.voice = atoi(v) != 0;
+        else if (!strcmp(line, "stt"))       cfg.stt = atoi(v);
+        else if (!strcmp(line, "wake") && *v) set(cfg.wake, sizeof cfg.wake, v);
         else if (!strcmp(line, "city"))      set(cfg.city, sizeof cfg.city, v);
     }
     fclose(f);
     if (cfg.model < 0 || cfg.model >= MODEL_COUNT) cfg.model = 1;
+    if (cfg.stt < 0 || cfg.stt >= STT_COUNT) cfg.stt = 1;
     if (cfg.provider < 0 || cfg.provider >= PROVIDER_COUNT) cfg.provider = 0;
 }
 
@@ -65,8 +69,8 @@ int cfg_save(void) {
     unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return -1;
-    dprintf(fd, "use_api=%d\nmodel=%d\nprovider=%d\napi_url=%s\napi_model=%s\napi_key=%s\ncity=%s\n",
-            cfg.use_api, cfg.model, cfg.provider, cfg.api_url, cfg.api_model, cfg.api_key, cfg.city);
+    dprintf(fd, "use_api=%d\nmodel=%d\nprovider=%d\napi_url=%s\napi_model=%s\napi_key=%s\ncity=%s\nvoice=%d\nstt=%d\nwake=%s\n",
+            cfg.use_api, cfg.model, cfg.provider, cfg.api_url, cfg.api_model, cfg.api_key, cfg.city, cfg.voice, cfg.stt, cfg.wake);
     if (close(fd)) return -1;
     return rename(tmp, cfg_path());
 }

@@ -29,6 +29,35 @@ const Model MODELS[] = {
       "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4", "2,7 GB" },
 };
 const int MODEL_COUNT = sizeof MODELS / sizeof *MODELS;
+
+#define WHISPER_URL "https://github.com/ggml-org/whisper.cpp/releases/download/v1.9.1/whisper-bin-ubuntu-x64.tar.gz"
+#define WHISPER_SHA "f3bf3b4369a99b54665b0f19b88483b30de27f25963b0414235dea03198515c5"
+#define PIPER_URL "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz"
+#define PIPER_SHA "a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992"
+#define WHISPER_HF "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
+#define VOICE_HF "https://huggingface.co/Thorsten-Voice/Piper/resolve/main/de_DE-thorsten-medium.onnx"
+#define VOICE_SHA "7e64762d8e5118bb578f2eea6207e1a35a8e0c30595010b666f983fc87bb7819"
+
+const Model STT_MODELS[] = {
+    { "base (schneller)", "ggml-base-q5_1.bin", WHISPER_HF "ggml-base-q5_1.bin",
+      "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898", "60 MB" },
+    { "small (genauer)", "ggml-small-q5_1.bin", WHISPER_HF "ggml-small-q5_1.bin",
+      "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb", "190 MB" },
+};
+const int STT_COUNT = sizeof STT_MODELS / sizeof *STT_MODELS;
+
+static void in_data(char *out, size_t n, const char *rel) { snprintf(out, n, "%s/%s", data_dir(), rel); }
+void stt_bin(char *out, size_t n)    { in_data(out, n, "engine/whisper-bin-ubuntu-x64/whisper-server"); }
+void piper_bin(char *out, size_t n)  { in_data(out, n, "engine/piper/piper"); }
+void voice_path(char *out, size_t n) { in_data(out, n, "models/de_DE-thorsten-medium.onnx"); }
+void stt_model(char *out, size_t n)  { snprintf(out, n, "%s/models/%s", data_dir(), STT_MODELS[cfg.stt].file); }
+
+int voice_ready(void) {
+    char a[1200], b[1200], c[1200], d[1200], j[1300];
+    stt_bin(a, sizeof a); piper_bin(b, sizeof b); stt_model(c, sizeof c); voice_path(d, sizeof d);
+    snprintf(j, sizeof j, "%s.json", d);
+    return !access(a, X_OK) && !access(b, X_OK) && !access(c, R_OK) && !access(d, R_OK) && !access(j, R_OK);
+}
 Setup setup = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
 void model_path(int i, char *out, size_t n) {
@@ -43,6 +72,7 @@ int local_ready(void) {
     server_bin(s, sizeof s);
     return !access(m, R_OK) && !access(s, X_OK);
 }
+int setup_needed(void) { return (!cfg.use_api && !local_ready()) || (cfg.voice && !voice_ready()); }
 
 static void status(const char *s, double p) {
     pthread_mutex_lock(&setup.lock);
@@ -120,10 +150,43 @@ static int download(const char *label, const char *url, const char *dest, const 
         if (atomic_load(&setup.cancel)) return -1;
         if (rc != CURLE_OK && http != 416) return -1;   /* keep .part for resume */
         status("Prüfe Prüfsumme …", -1);
-        if (sha_ok(part, sha)) return rename(part, dest);
+        if (!sha || sha_ok(part, sha)) return rename(part, dest);
         unlink(part);                                   /* corrupt: start over once */
     }
     return -1;
+}
+
+/* Download one file unless it is already there. */
+static int fetch(const char *label, const char *url, const char *dest, const char *sha) {
+    return access(dest, R_OK) ? download(label, url, dest, sha) : 0;
+}
+/* Download a .tar.gz into engine/ and unpack it unless `bin` already exists. */
+static int engine(const char *label, const char *url, const char *sha, const char *bin) {
+    if (!access(bin, X_OK)) return 0;
+    char dir[1200], tgz[1300];
+    snprintf(dir, sizeof dir, "%s/engine", data_dir());
+    mkdirs(dir);
+    snprintf(tgz, sizeof tgz, "%s/download.tar.gz", dir);
+    unlink(tgz);
+    if (download(label, url, tgz, sha)) return -1;
+    char *a[] = { "tar", "-xzf", tgz, "-C", dir, NULL };
+    int rc = run(a);
+    unlink(tgz);
+    return rc;
+}
+static const char *voice_setup(void) {
+    char bin[1200], path[1200], json[1300];
+    stt_bin(bin, sizeof bin);
+    if (engine("Lade Spracherkennung (whisper.cpp)", WHISPER_URL, WHISPER_SHA, bin)) return "Spracherkennung fehlgeschlagen.";
+    stt_model(path, sizeof path);
+    if (fetch("Lade Sprachmodell", STT_MODELS[cfg.stt].url, path, STT_MODELS[cfg.stt].sha256)) return "Download des Sprachmodells fehlgeschlagen.";
+    piper_bin(bin, sizeof bin);
+    if (engine("Lade Stimme (Piper)", PIPER_URL, PIPER_SHA, bin)) return "Download von Piper fehlgeschlagen.";
+    voice_path(path, sizeof path);
+    snprintf(json, sizeof json, "%s.json", path);
+    if (fetch("Lade deutsche Stimme", VOICE_HF, path, VOICE_SHA) ||
+        fetch("Lade Stimmen-Konfiguration", VOICE_HF ".json", json, NULL)) return "Download der Stimme fehlgeschlagen.";
+    return NULL;
 }
 
 static void *worker(void *arg) {
@@ -142,28 +205,15 @@ static void *worker(void *arg) {
     if (!statvfs(dir, &vs) && (double)vs.f_bavail * vs.f_frsize < 3.5e9 && m == 2)
         err = "Zu wenig Speicherplatz (ca. 3,5 GB frei nötig).";
 
-    server_bin(bin, sizeof bin);
-    if (!err && access(bin, X_OK)) {
-        snprintf(dir, sizeof dir, "%s/engine", data_dir());
-        mkdirs(dir);
-        snprintf(path, sizeof path, "%s/llama.tar.gz", dir);
-        if (download("Lade KI-Engine (llama.cpp)", ENGINE_URL, path, ENGINE_SHA))
-            err = "Download der Engine fehlgeschlagen.";
-        else {
-            char *a[] = { "tar", "-xzf", path, "-C", dir, NULL };
-            if (run(a)) err = "Entpacken fehlgeschlagen.";
-            unlink(path);
-        }
-    }
-    if (!err) {
+    if (!err && !cfg.use_api) {
+        server_bin(bin, sizeof bin);
+        if (engine("Lade KI-Engine (llama.cpp)", ENGINE_URL, ENGINE_SHA, bin)) err = "Download der Engine fehlgeschlagen.";
         model_path(m, path, sizeof path);
-        if (access(path, R_OK)) {
-            char label[200];
-            snprintf(label, sizeof label, "Lade %s", MODELS[m].name);
-            if (download(label, MODELS[m].url, path, MODELS[m].sha256))
-                err = "Download des Modells fehlgeschlagen.";
-        }
+        char label[200];
+        snprintf(label, sizeof label, "Lade %s", MODELS[m].name);
+        if (!err && fetch(label, MODELS[m].url, path, MODELS[m].sha256)) err = "Download des Modells fehlgeschlagen.";
     }
+    if (!err && cfg.voice) err = voice_setup();
     status(err ? err : "Fertig!", err ? 0 : 1);
     pthread_mutex_lock(&setup.lock);
     setup.failed = err != NULL;

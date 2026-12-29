@@ -152,7 +152,16 @@ static int number_before(const char *t, const char *unit) {
     while (u > t && u[-1] == ' ') u--;
     const char *s = u;
     while (s > t && isdigit((unsigned char)s[-1])) s--;
-    return s == u ? 0 : atoi(s);
+    if (s != u) return atoi(s);
+    static const struct { const char *w; int v; } words[] = {
+        { "fünfzehn", 15 }, { "zwanzig", 20 }, { "dreißig", 30 }, { "eine", 1 }, { "einer", 1 }, { "zwei", 2 },
+        { "drei", 3 }, { "vier", 4 }, { "fünf", 5 }, { "sechs", 6 }, { "sieben", 7 }, { "acht", 8 },
+        { "neun", 9 }, { "zehn", 10 }, { "elf", 11 }, { "zwölf", 12 }, { NULL, 0 } };
+    for (int i = 0; words[i].w; i++) {
+        size_t l = strlen(words[i].w);
+        if ((size_t)(u - t) >= l && !strncmp(u - l, words[i].w, l)) return words[i].v;
+    }
+    return 0;
 }
 
 static void status_line(Action *a) {

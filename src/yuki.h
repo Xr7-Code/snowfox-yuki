@@ -13,6 +13,9 @@ typedef struct {
     int  provider;           /* index into PROVIDERS */
     char api_url[256], api_model[128], api_key[512];
     char city[128];
+    int  voice;              /* wake word + spoken answers */
+    int  stt;                /* index into STT_MODELS */
+    char wake[32];
 } Config;
 extern Config cfg;
 void cfg_load(void);
@@ -28,6 +31,14 @@ extern const int MODEL_COUNT;
 void model_path(int i, char *out, size_t n);
 void server_bin(char *out, size_t n);
 int  local_ready(void);      /* engine and selected model present */
+extern const Model STT_MODELS[];
+extern const int STT_COUNT;
+int  voice_ready(void);      /* whisper, piper and both voice files present */
+int  setup_needed(void);
+void stt_bin(char *out, size_t n);
+void stt_model(char *out, size_t n);
+void piper_bin(char *out, size_t n);
+void voice_path(char *out, size_t n);
 typedef struct {
     pthread_mutex_t lock;
     char status[256];
@@ -71,6 +82,17 @@ int    actions_poll(char *out, size_t n);            /* finished timers/download
 int    music_playing(void);
 void   actions_shutdown(void);
 Emotion emotion_guess(const char *text);
+
+/* ---- voice.c ---- */
+int  voice_start(void);
+void voice_stop(void);
+int  voice_active(void);
+void voice_say(const char *s, size_t n);
+void voice_hush(void);
+int  voice_talking(void);
+int  voice_hearing(void);
+int  voice_poll(char *out, size_t n);
+const char *wake_find(const char *text, const char *wake);
 
 /* ---- face.c ---- */
 void face_set(Emotion e);

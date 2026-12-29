@@ -19,7 +19,7 @@
 #include <unistd.h>
 
 enum { SCR_FACE, SCR_SETUP, SCR_SETTINGS };
-enum { R_MODE, R_MODEL, R_PROVIDER, R_URL, R_APIMODEL, R_KEY, R_CITY, R_SAVE, R_COUNT };
+enum { R_MODE, R_MODEL, R_PROVIDER, R_URL, R_APIMODEL, R_KEY, R_CITY, R_VOICE, R_STT, R_WAKE, R_SAVE, R_COUNT };
 
 static Display *dpy;
 static Window win;
@@ -34,6 +34,10 @@ static double shown;                            /* typewriter position (bytes) *
 static int waiting_job, awake, loading, resubmit;
 static int scroll;                              /* lines scrolled up from the end */
 static int sel, editing;
+static size_t voiced;                           /* bytes of the answer already queued for speech */
+static char heard_line[1024];                   /* what the microphone understood */
+static double listen_until;                     /* follow-up without wake word */
+static int was_talking;
 static double load_since, health_at;
 static struct { double x, y, w, h; int id; } hits[16];
 static int nhits, hover_x, hover_y;
@@ -49,6 +53,9 @@ static void speak(const char *s, Emotion e) {
     snprintf(answer, sizeof answer, "%s", s);
     shown = 0;
     scroll = 0;
+    voiced = 0;
+    heard_line[0] = 0;
+    voice_hush();
     face_set(e);
     last_input = now_s;
 }
@@ -60,13 +67,20 @@ static void wake_up(void) {
     last_input = now_s;
 }
 
+static void apply_voice(void) {
+    voice_stop();
+    if (cfg.voice && voice_ready() && voice_start()) speak("Die Spracheingabe startet nicht.", EMO_SAD);
+}
+
 /* Bring up whatever backend is configured. */
 static void start_backend(void) {
     server_stop();
     awake = 0;
     loading = 0;
+    voice_stop();
+    if (setup_needed()) { screen = SCR_SETUP; return; }
+    apply_voice();
     if (cfg.use_api) { wake_up(); return; }
-    if (!local_ready()) { screen = SCR_SETUP; return; }
     if (server_start()) { wake_up(); speak("Ich konnte das Modell nicht starten.", EMO_SAD); return; }
     loading = 1;
     load_since = now_s;
@@ -98,6 +112,8 @@ static void submit(void) {
     snprintf(line, sizeof line, "%s", input);
     input[0] = 0;
     answer[0] = 0;
+    voice_hush();
+    voiced = 0;
     shown = 0;
     scroll = 0;
     Emotion mood = emotion_guess(line);
@@ -133,7 +149,7 @@ static void poll_job(void) {
         return;
     }
     if (*s && (waiting_job == 2 || done)) {
-        if (waiting_job == 1) shown = 0;
+        if (waiting_job == 1) { shown = 0; voiced = 0; voice_hush(); }
         snprintf(answer, sizeof answer, "%s", s);
         face_set(err ? EMO_SAD : emotion_guess(answer));
     }
@@ -143,6 +159,41 @@ static void poll_job(void) {
         if (atomic_load(&job.cancel) && !*answer) face_set(EMO_NEUTRAL);
         last_input = now_s;
     }
+}
+
+/* ---- voice ---- */
+static void on_heard(const char *t) {
+    if (screen != SCR_FACE || *input) return;         /* typing has priority */
+    const char *cmd = wake_find(t, cfg.wake);
+    if (!cmd) {
+        if (now_s > listen_until) return;             /* not meant for us */
+        cmd = t;
+    }
+    last_input = now_s;
+    face_set(EMO_NEUTRAL);
+    face_blink();
+    if (!*cmd) {
+        speak("Ja?", EMO_NEUTRAL);
+        listen_until = now_s + 10;
+        return;
+    }
+    listen_until = 0;
+    snprintf(input, sizeof input, "%s", cmd);
+    char shown_cmd[sizeof heard_line];
+    snprintf(shown_cmd, sizeof shown_cmd, "› %.900s", cmd);
+    submit();
+    snprintf(heard_line, sizeof heard_line, "%s", shown_cmd);
+}
+
+/* Speak the answer sentence by sentence while it is still streaming. */
+static void feed_voice(void) {
+    size_t len = strlen(answer), end = voiced;
+    if (!voice_active() || voiced >= len) return;
+    if (!waiting_job) end = len;
+    else if (waiting_job == 2)
+        for (size_t i = voiced; i + 1 < len; i++)
+            if (strchr(".!?", answer[i]) && answer[i + 1] == ' ') end = i + 1;
+    if (end > voiced) { voice_say(answer + voiced, end - voiced); voiced = end; }
 }
 
 /* ---- drawing ---- */
@@ -220,29 +271,32 @@ static void draw_setup(cairo_t *cr) {
     }
     y = text(cr, "Damit ich offline denken kann, lade ich einmalig eine kleine KI-Engine (25 MB) und ein Modell.\n"
                  "1. Modell wählen   2. Weiter klicken   3. Kurz warten\n"
-                 "Kein Passwort nötig. Nur falls Systempakete fehlen, fragt dein System danach.", y, 16, 0.7, 0) + 24;
+                 "Kein Passwort nötig. Nur falls Systempakete fehlen, fragt dein System danach.", y, 16, 0.7, 0) + 16;
+    if (cfg.voice) y = text(cr, "Sprachmodus an: zusätzlich Spracherkennung und Stimme (ca. 180–310 MB).", y - 8, 15, 1, 0) + 10;
     double bw = W * 0.55 > 340 ? W * 0.55 : 340, x = (W - bw) / 2;
     char label[160];
     for (int i = 0; i < MODEL_COUNT; i++, y += 50) {
         snprintf(label, sizeof label, "%s%s  ·  %s", i == cfg.model ? "●  " : "○  ", MODELS[i].name, MODELS[i].size);
         button(cr, 10 + i, label, x, y, bw, 42, 0);
     }
-    y += 12;
+    button(cr, 3, cfg.voice ? "Sprache: an  (antippen zum Ausschalten)" : "Sprache: aus  (antippen für Wakeword und Stimme)", x, y, bw, 42, 0);
+    y += 56;
     button(cr, 1, "Weiter  →", x, y, bw * 0.58, 48, 1);
     button(cr, 2, "Lieber API nutzen", x + bw * 0.62, y, bw * 0.38, 48, 0);
-    if (failed) text(cr, st, y + 62, 15, 1, 0);
+    if (failed) text(cr, st, y + 58, 15, 1, 0);
 }
 
 static char *field(int row) {
     return row == R_URL ? cfg.api_url : row == R_APIMODEL ? cfg.api_model
-         : row == R_KEY ? cfg.api_key : row == R_CITY ? cfg.city : NULL;
+         : row == R_KEY ? cfg.api_key : row == R_CITY ? cfg.city : row == R_WAKE ? cfg.wake : NULL;
 }
 static size_t field_size(int row) {
     return row == R_URL ? sizeof cfg.api_url : row == R_APIMODEL ? sizeof cfg.api_model
-         : row == R_KEY ? sizeof cfg.api_key : sizeof cfg.city;
+         : row == R_KEY ? sizeof cfg.api_key : row == R_WAKE ? sizeof cfg.wake : sizeof cfg.city;
 }
 static void draw_settings(cairo_t *cr) {
-    static const char *names[] = { "Modus", "Offline-Modell", "API-Anbieter", "API-URL", "API-Modell", "API-Key", "Wetter-Ort" };
+    static const char *names[] = { "Modus", "Offline-Modell", "API-Anbieter", "API-URL", "API-Modell", "API-Key", "Wetter-Ort",
+                                   "Sprache", "Spracherkennung", "Wakeword" };
     text(cr, "Einstellungen", H * 0.04, 26, 1, 0);
     double step = (H * 0.80) / R_COUNT, bh = step * 0.78 > 46 ? 46 : step * 0.78;
     double bw = W * 0.86 > 720 ? 720 : W * 0.86, x = (W - bw) / 2, y = H * 0.13;
@@ -256,6 +310,8 @@ static void draw_settings(cairo_t *cr) {
             size_t l = strlen(f);
             snprintf(v, sizeof v, "••••••••%s", l > 8 ? f + l - 4 : "");
         } else if (f) snprintf(v, sizeof v, "%s", f);
+        else if (i == R_STT) snprintf(v, sizeof v, "%s", STT_MODELS[cfg.stt].name);
+        if (i == R_VOICE) snprintf(v, sizeof v, "%s", cfg.voice ? "An (Wakeword + Stimme)" : "Aus");
         if (i == R_SAVE) snprintf(label, sizeof label, "Speichern und zurück");
         else snprintf(label, sizeof label, "%s:  %s%s", names[i], *v || (editing && i == sel) ? v : "—",
                       editing && i == sel ? "▏" : "");
@@ -300,35 +356,51 @@ static void subtitles(cairo_t *cr, double size) {
 }
 
 static void draw_face(cairo_t *cr, double dt) {
-    if (awake) face_draw(cr, W, H, dt, *input != 0, music_playing());
+    if (awake) face_draw(cr, W, H, dt, *input != 0, music_playing() || voice_talking());
+    if (voice_active()) {                             /* microphone indicator */
+        double g = voice_hearing() || now_s < listen_until ? 1 : 0.25;
+        cairo_set_source_rgb(cr, g, g, g);
+        cairo_arc(cr, 22, H - 22, voice_hearing() ? 8 : 5, 0, 6.2832);
+        cairo_fill(cr);
+    }
+    if (*heard_line && !*input) text(cr, heard_line, H * 0.545, 14, 0.45, 1);
     else if (loading && now_s - load_since > 3) text(cr, "wacht auf …", H * 0.9, 14, 0.3, 0);
     double size = H * 0.036 < 17 ? 17 : H * 0.036;
     if (*input) text(cr, input, H * 0.66, size, 1, 3);
     else if (*answer) subtitles(cr, size);
-    if (now_s < hint_until) text(cr, "Schreib einfach los  ·  F2 Einstellungen  ·  F11 Vollbild  ·  ↑↓ blättern", H * 0.93, 13, 0.35, 0);
+    if (now_s < hint_until) text(cr, "Schreib einfach los  ·  F2 Einstellungen  ·  F11 Vollbild  ·  F4 sprechen  ·  Esc Ruhe", H * 0.93, 13, 0.35, 0);
 }
 
 /* ---- input ---- */
+static void apply_settings(int old_api, int old_model);
+static int saved_api, saved_model, saved_voice, saved_stt;
 static void apply_settings(int old_api, int old_model) {
+    if (!*cfg.wake) snprintf(cfg.wake, sizeof cfg.wake, "yuki");
     cfg_save();
     screen = SCR_FACE;
-    if (old_api != cfg.use_api || old_model != cfg.model || (!cfg.use_api && !server_alive())) {
+    int voice_changed = saved_voice != cfg.voice || saved_stt != cfg.stt;
+    saved_voice = cfg.voice;
+    saved_stt = cfg.stt;
+    if (voice_changed && !setup_needed()) apply_voice();
+    if (old_api != cfg.use_api || old_model != cfg.model || (!cfg.use_api && !server_alive()) || setup_needed()) {
         chat_reset();
         cancel_job();
         start_backend();
     }
 }
-static int saved_api, saved_model;
 
 static void click(int id) {
     if (id >= 10 && id < 10 + MODEL_COUNT) cfg.model = id - 10;
-    else if (id == 1) { cfg.use_api = 0; cfg_save(); setup_start(cfg.model); }
+    else if (id == 3) { cfg.voice = !cfg.voice; cfg_save(); if (!setup_needed()) { screen = SCR_FACE; start_backend(); } }
+    else if (id == 1) { cfg_save(); setup_start(cfg.model); }
     else if (id == 2) { cfg.use_api = 1; screen = SCR_SETTINGS; sel = R_PROVIDER; editing = 0; saved_api = -1; }
     else if (id >= 100) {
         sel = id - 100;
         editing = 0;
         if (sel == R_MODE) cfg.use_api = !cfg.use_api;
         else if (sel == R_MODEL) cfg.model = (cfg.model + 1) % MODEL_COUNT;
+        else if (sel == R_VOICE) cfg.voice = !cfg.voice;
+        else if (sel == R_STT) cfg.stt = (cfg.stt + 1) % STT_COUNT;
         else if (sel == R_PROVIDER) {
             cfg.provider = (cfg.provider + 1) % PROVIDER_COUNT;
             snprintf(cfg.api_url, sizeof cfg.api_url, "%s", PROVIDERS[cfg.provider].url);
@@ -374,6 +446,7 @@ static void key(XKeyEvent *ev) {
         XSendEvent(dpy, DefaultRootWindow(dpy), False, SubstructureRedirectMask | SubstructureNotifyMask, &e);
         return;
     }
+    if (ks == XK_F4 && screen == SCR_FACE) { voice_hush(); listen_until = now_s + 10; return; }
     if (ctrl && (ks == XK_q)) { quit = 1; return; }
     if (ctrl && (ks == XK_v)) { XConvertSelection(dpy, a_clip, a_utf8, a_prop, win, ev->time); return; }
 
@@ -399,12 +472,13 @@ static void key(XKeyEvent *ev) {
     if (ks == XK_Return || ks == XK_KP_Enter) submit();
     else if (ks == XK_Escape) {
         if (*input) input[0] = 0;
-        else { cancel_job(); answer[0] = 0; face_set(EMO_NEUTRAL); }
+        else if (voice_talking()) { voice_hush(); voiced = sizeof answer; }
+        else { cancel_job(); answer[0] = 0; heard_line[0] = 0; face_set(EMO_NEUTRAL); }
     } else if (ks == XK_BackSpace) { if (ctrl) input[0] = 0; else backspace(input); }
     else if (ks == XK_Up) scroll++;
     else if (ks == XK_Down) { if (scroll) scroll--; }
     else if (!ctrl && n > 0 && (unsigned char)buf[0] >= 0x20 && buf[0] != 0x7F) {
-        if (!*input && !waiting_job) { answer[0] = 0; face_set(EMO_NEUTRAL); }
+        if (!*input && !waiting_job) { answer[0] = 0; heard_line[0] = 0; voice_hush(); face_set(EMO_NEUTRAL); }
         append(input, sizeof input, buf, n);
     }
 }
@@ -431,7 +505,7 @@ static void on_signal(int s) { (void)s; quit = 1; }
 int main(int argc, char **argv) {
     if (argc > 1) {
         int v = !strcmp(argv[1], "--version");
-        puts(v ? "snowfox-yuki 1.0.1" : "usage: snowfox yuki [--version]\n  Offline AI companion. F2 settings, F11 fullscreen, Ctrl+Q quit.");
+        puts(v ? "snowfox-yuki 1.1.0" : "usage: snowfox yuki [--version]\n  Offline AI companion. F2 settings, F4 talk, F11 fullscreen, Ctrl+Q quit.");
         return 0;
     }
     setlocale(LC_ALL, "");
@@ -487,6 +561,8 @@ int main(int argc, char **argv) {
     start_backend();
     saved_api = cfg.use_api;
     saved_model = cfg.model;
+    saved_voice = cfg.voice;
+    saved_stt = cfg.stt;
 
     double prev = now_s;
     int prev_screen = screen;
@@ -515,7 +591,7 @@ int main(int argc, char **argv) {
         now_s = mono();
         double dt = now_s - prev;
         prev = now_s;
-        if (screen == SCR_SETTINGS && prev_screen == SCR_FACE) { saved_api = cfg.use_api; saved_model = cfg.model; }
+        if (screen == SCR_SETTINGS && prev_screen == SCR_FACE) { saved_api = cfg.use_api; saved_model = cfg.model; saved_voice = cfg.voice; saved_stt = cfg.stt; }
         prev_screen = screen;
 
         if (loading && now_s > health_at) {
@@ -540,6 +616,16 @@ int main(int argc, char **argv) {
         if (screen == SCR_FACE && !waiting_job && actions_poll(note, sizeof note)) speak(note, EMO_SURPRISED);
 
         if (resubmit && !waiting_job) { resubmit = 0; submit(); }
+
+        char said[1024];
+        if (voice_poll(said, sizeof said)) on_heard(said);
+        feed_voice();
+        /* after a question, the next sentence needs no wake word */
+        int talking = voice_talking();
+        size_t al = strlen(answer);
+        if (was_talking && !talking && al && answer[al - 1] == '?') listen_until = now_s + 10;
+        was_talking = talking;
+        if (talking) last_input = now_s;
 
         if (shown < strlen(answer)) shown += dt * 32;          /* typewriter */
         if (awake && !*input && !waiting_job && !music_playing() && now_s - last_input > 180)
@@ -566,6 +652,7 @@ int main(int argc, char **argv) {
     }
     cancel_job();
     atomic_store(&setup.cancel, 1);
+    voice_stop();
     actions_shutdown();
     server_stop();
     cairo_surface_destroy(xs);

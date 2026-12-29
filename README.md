@@ -26,6 +26,15 @@ Modell nach `~/.local/share/snowfox-yuki` (mit SHA-256-Prüfung, fortsetzbar).
 F11 Vollbild · Antworten bleiben stehen, bis du weitertippst (↑↓/Mausrad blättert) · Esc abbrechen · Strg+V einfügen · Strg+Q beenden.
 Nach 3 Minuten Ruhe schläft Yuki ein.
 
+## Sprache
+In den Einstellungen (F2) **Sprache: An** wählen, speichern, **Weiter** klicken.
+- „Yuki, wie ist das Wetter?“ – oder „Yuki“, auf „Ja?“ warten, dann sprechen.
+- F4: ohne Wakeword sprechen. Esc: Yuki hört auf zu reden.
+- Der Punkt unten links zeigt, dass das Mikrofon an ist (hell = hört zu).
+- Während Yuki spricht, wird das Mikrofon ignoriert.
+- Bei Musik über Lautsprecher klappt das Wakeword schlecht: Kopfhörer nutzen oder tippen.
+- Spracherkennung: whisper.cpp 1.9.1, Stimme: Piper (Thorsten). Alles offline.
+
 ## Daten
 - Einstellungen inkl. API-Key: `~/.config/snowfox/yuki.conf` (Rechte 600, Klartext)
 - Offline bleibt das Gespräch auf dem Rechner. Wetter, Musik und Downloads brauchen Internet.
