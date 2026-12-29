@@ -85,6 +85,49 @@ static void play(const char *q) {
 }
 int music_playing(void) { return music > 0 && !paused; }
 
+static void drop(char *p, size_t n) { memmove(p, p + n, strlen(p + n) + 1); }
+
+/* Is this a request for music? If so, q receives the search term. */
+static int music_query(const char *in, const char *low, char *q, size_t n) {
+    int verb = ANY(low, "spiel", "play ", "stream ");
+    int thing = ANY(low, "lied", "song", "musik", "\"", "„");
+    int start = !strncmp(low, "spiel", 5) || !strncmp(low, "play ", 5) || !strncmp(low, "stream ", 7);
+    int ask = ANY(low, "abspiel", "spiel mir", "spiele mir", "spiel mal", "spiele mal", "spiel bitte", "spiele bitte")
+              || (verb && (thing || ANY(low, "kannst du", "könntest du", "bitte", "yuki")))
+              || (thing && ANY(low, "hören", "anmach", "mach ", "leg "));
+    if (!(start || ask) || ANY(low, "schach", "ein spiel", "spielen wir", "spiele gern", "spiel gern")) return 0;
+
+    static const char *const lead[] = { "hey ", "hallo ", "yuki", ",", ":", " ", "kannst du ", "könntest du ",
+        "ich will ", "ich möchte ", "bitte ", "mir ", "mal ", "doch ", "gerne ", "spiele ", "spiel ", "spielen ",
+        "play ", "stream ", "mach ", "leg ", "das lied ", "den song ", "den titel ", "lied ", "song ",
+        "musik von ", "etwas von ", "was von ", "von ", NULL };
+    static const char *const tail[] = { " abspielen", " abspielst", " spielen", " hören", " anmachen", " ab",
+        " an", " auf", " vor", " bitte", " mal", " das lied", " den song", " auf youtube", ",", ".", "?", "!", " ", NULL };
+    char l[512];
+    snprintf(q, n, "%.500s", in);
+    for (int again = 1; again; ) {
+        again = 0;
+        lower(l, q, sizeof l);
+        for (int i = 0; lead[i] && !again; i++)
+            if (!strncmp(l, lead[i], strlen(lead[i]))) { drop(q, strlen(lead[i])); again = 1; }
+        size_t len = strlen(l);
+        for (int i = 0; tail[i] && !again; i++) {
+            size_t k = strlen(tail[i]);
+            if (len >= k && !strcmp(l + len - k, tail[i])) { q[len - k] = 0; again = 1; }
+        }
+    }
+    /* quotes and commas only disturb the search */
+    char *d = q;
+    for (const char *s = q; *s; s++) {
+        if (!strncmp(s, "„", 3) || !strncmp(s, "“", 3) || !strncmp(s, "”", 3)) { s += 2; continue; }
+        if (*s != '"' && *s != ',') *d++ = *s;
+    }
+    *d = 0;
+    if (!*q || !strcasecmp(q, "musik") || !strcasecmp(q, "was") || !strcasecmp(q, "etwas"))
+        snprintf(q, n, "lofi hip hop radio");
+    return 1;
+}
+
 static void say(Action *a, const char *s) {
     a->kind = ACT_SAY;
     snprintf(a->text, sizeof a->text, "%s", s);
@@ -177,21 +220,8 @@ Action actions_handle(const char *input) {
         say(&a, has(low, "lauter") ? "Lauter." : "Leiser.");
         return a;
     }
-    static const char *const play_words[] = { "spiele ", "spiel ", "play ", "stream ", NULL };
-    for (int i = 0; play_words[i]; i++) {
-        const char *p = strstr(low, play_words[i]);
-        if (!p || (p != low && p[-1] != ' ')) continue;
-        /* only as a request, not "ich spiele gern Schach" */
-        if (p != low && !ANY(low, "bitte", "kannst du", "könntest du", "yuki")) continue;
-        char q[512];
-        snprintf(q, sizeof q, "%s", in + (p - low) + strlen(play_words[i]));
-        trim(q);
-        static const char *const tail[] = { "ab", "bitte", "vor", NULL };
-        cut_words(q, tail); cut_words(q, tail);
-        static const char *const lead[] = { "mir ", "mal ", "bitte ", "etwas von ", "was von ", "musik von ", NULL };
-        for (int k = 0; lead[k]; k++)
-            if (!strncasecmp(q, lead[k], strlen(lead[k]))) memmove(q, q + strlen(lead[k]), strlen(q + strlen(lead[k])) + 1);
-        if (!*q || !strcasecmp(q, "musik")) snprintf(q, sizeof q, "lofi hip hop radio");
+    char q[512];
+    if (music_query(in, low, q, sizeof q)) {
         play(q);
         a.kind = ACT_SAY;
         snprintf(a.text, sizeof a.text, "Ich spiele %.200s. Sag \"stopp\", wenn es reicht.", q);

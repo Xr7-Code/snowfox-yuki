@@ -23,7 +23,7 @@ Modell nach `~/.local/share/snowfox-yuki` (mit SHA-256-Prüfung, fortsetzbar).
 | `wie spät ist es`, `akku`, `öffne browser/terminal/downloads` | |
 | `vergiss alles`, `hilfe`, `beenden` | |
 
-F11 Vollbild · ↑ ganze Antwort · Esc abbrechen · Strg+V einfügen · Strg+Q beenden.
+F11 Vollbild · Antworten bleiben stehen, bis du weitertippst (↑↓/Mausrad blättert) · Esc abbrechen · Strg+V einfügen · Strg+Q beenden.
 Nach 3 Minuten Ruhe schläft Yuki ein.
 
 ## Daten

@@ -233,7 +233,8 @@ void chat_start(const char *user) {
     snprintf(sys, sizeof sys,
         "Du bist Yuki, ein freundlicher kleiner Assistent auf SnowFoxOS. Heute ist der %s. "
         "Antworte in der Sprache des Nutzers, kurz (1-3 Sätze), ohne Markdown und ohne Emojis. "
-        "Wenn du etwas nicht weißt, sag es. Nur wenn der Nutzer eine dieser Aktionen verlangt, "
+        "Wenn du etwas nicht weißt, sag es. Du kannst Musik abspielen und das Wetter nachsehen; "
+        "behaupte nie, dafür keinen Zugriff zu haben. Nur wenn der Nutzer eine dieser Aktionen verlangt, "
         "antworte ausschließlich mit: [[musik: Suchbegriff]] oder [[wetter: Ort]] oder [[einstellungen]].", date);
     cJSON *body = cJSON_CreateObject();
     cJSON_AddStringToObject(body, "model", cfg.use_api ? cfg.api_model : "local");
@@ -281,6 +282,8 @@ static cJSON *get_json(const char *url) {
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, to_buf);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &b);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 15L);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(c, CURLOPT_IPRESOLVE, (long)CURL_IPRESOLVE_V4);   /* broken IPv6 stalls */
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
     if (curl_easy_perform(c) == CURLE_OK && b.p) j = cJSON_Parse(b.p);

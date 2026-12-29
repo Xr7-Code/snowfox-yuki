@@ -30,8 +30,9 @@ static double now_s, last_input, hint_until;
 
 static char input[1024];
 static char answer[8192];                       /* what the subtitles show */
-static double shown, answer_done_at;            /* typewriter position (bytes) */
-static int waiting_job, awake, loading, show_full;
+static double shown;                            /* typewriter position (bytes) */
+static int waiting_job, awake, loading, resubmit;
+static int scroll;                              /* lines scrolled up from the end */
 static int sel, editing;
 static double load_since, health_at;
 static struct { double x, y, w, h; int id; } hits[16];
@@ -47,8 +48,7 @@ static double mono(void) {
 static void speak(const char *s, Emotion e) {
     snprintf(answer, sizeof answer, "%s", s);
     shown = 0;
-    answer_done_at = 0;
-    show_full = 0;
+    scroll = 0;
     face_set(e);
     last_input = now_s;
 }
@@ -80,7 +80,7 @@ static void run_action(Action *a) {
     switch (a->kind) {
     case ACT_SAY:      speak(a->text, emotion_guess(a->text)); break;
     case ACT_SETTINGS: screen = SCR_SETTINGS; sel = 0; editing = 0; face_set(EMO_NEUTRAL); break;
-    case ACT_WEATHER:  answer[0] = 0; face_set(EMO_THINK); waiting_job = 1; weather_start(a->city, a->day); break;
+    case ACT_WEATHER:  speak("Ich schaue nach …", EMO_THINK); waiting_job = 1; weather_start(a->city, a->day); break;
     case ACT_RESET:    chat_reset(); speak("Okay, neues Gespräch.", EMO_HAPPY); break;
     case ACT_QUIT:     quit = 1; break;
     default: break;
@@ -93,11 +93,13 @@ static void submit(void) {
     pthread_mutex_lock(&job.lock);
     busy = job.state == JOB_RUNNING;
     pthread_mutex_unlock(&job.lock);
-    if (busy) { cancel_job(); return; }         /* keep the text for the next Enter */
+    if (busy) { cancel_job(); resubmit = 1; return; }  /* sent once the old job stopped */
     char line[sizeof input];
     snprintf(line, sizeof line, "%s", input);
     input[0] = 0;
     answer[0] = 0;
+    shown = 0;
+    scroll = 0;
     Emotion mood = emotion_guess(line);
     Action a = actions_handle(line);
     if (a.kind != ACT_NONE) {
@@ -130,7 +132,8 @@ static void poll_job(void) {
         speak("Das habe ich nicht verstanden.", EMO_SAD);
         return;
     }
-    if (*s) {
+    if (*s && (waiting_job == 2 || done)) {
+        if (waiting_job == 1) shown = 0;
         snprintf(answer, sizeof answer, "%s", s);
         face_set(err ? EMO_SAD : emotion_guess(answer));
     }
@@ -262,24 +265,47 @@ static void draw_settings(cairo_t *cr) {
          H * 0.95, 13, 0.45, 0);
 }
 
+/* The whole answer stays on screen: smaller font first, then scrolling. */
+static void subtitles(cairo_t *cr, double size) {
+    char part[sizeof answer];
+    size_t n = (size_t)shown, len = strlen(answer);
+    if (n > len) n = len;
+    while (n < len && (answer[n] & 0xC0) == 0x80) n++;       /* whole UTF-8 chars */
+    memcpy(part, answer, n);
+    part[n] = 0;
+
+    double top = H * 0.60, room = H * 0.31, width = W * 0.82;
+    int h;
+    for (;; size -= 1) {        /* measure the full text so the size does not jump */
+        PangoLayout *m = layout(cr, answer, size, width);
+        pango_layout_get_pixel_size(m, NULL, &h);
+        g_object_unref(m);
+        if (h <= room || size <= 15) break;
+    }
+    PangoLayout *l = layout(cr, part, size, width);
+    pango_layout_get_pixel_size(l, NULL, &h);
+    int lines = pango_layout_get_line_count(l);
+    double lh = lines ? (double)h / lines : size * 1.3, off = 0;
+    int hidden = h > room ? (int)((h - room) / lh + 0.999) : 0;
+    if (scroll > hidden) scroll = hidden;
+    if (hidden) off = (hidden - scroll) * lh;
+    cairo_save(cr);
+    cairo_rectangle(cr, 0, top, W, (int)(room / lh) * lh + 2);
+    cairo_clip(cr);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_move_to(cr, (W - width) / 2, top - off);
+    pango_cairo_show_layout(cr, l);
+    cairo_restore(cr);
+    g_object_unref(l);
+}
+
 static void draw_face(cairo_t *cr, double dt) {
     if (awake) face_draw(cr, W, H, dt, *input != 0, music_playing());
     else if (loading && now_s - load_since > 3) text(cr, "wacht auf …", H * 0.9, 14, 0.3, 0);
-    double size = H * 0.036 < 17 ? 17 : H * 0.036, y = H * 0.66;
-    if (*input) text(cr, input, y, size, 1, 3);
-    else if (*answer) {
-        if (show_full) text(cr, answer, H * 0.62, size * 0.75, 1, 0);
-        else {
-            char part[sizeof answer];
-            size_t n = (size_t)shown, len = strlen(answer);
-            if (n > len) n = len;
-            while (n < len && (answer[n] & 0xC0) == 0x80) n++;   /* whole UTF-8 chars */
-            memcpy(part, answer, n);
-            part[n] = 0;
-            text(cr, part, y, size, 1, 2);
-        }
-    }
-    if (now_s < hint_until) text(cr, "Schreib einfach los  ·  F2 Einstellungen  ·  F11 Vollbild  ·  ↑ ganze Antwort", H * 0.93, 13, 0.35, 0);
+    double size = H * 0.036 < 17 ? 17 : H * 0.036;
+    if (*input) text(cr, input, H * 0.66, size, 1, 3);
+    else if (*answer) subtitles(cr, size);
+    if (now_s < hint_until) text(cr, "Schreib einfach los  ·  F2 Einstellungen  ·  F11 Vollbild  ·  ↑↓ blättern", H * 0.93, 13, 0.35, 0);
 }
 
 /* ---- input ---- */
@@ -375,9 +401,10 @@ static void key(XKeyEvent *ev) {
         if (*input) input[0] = 0;
         else { cancel_job(); answer[0] = 0; face_set(EMO_NEUTRAL); }
     } else if (ks == XK_BackSpace) { if (ctrl) input[0] = 0; else backspace(input); }
-    else if (ks == XK_Up) show_full = !show_full;
+    else if (ks == XK_Up) scroll++;
+    else if (ks == XK_Down) { if (scroll) scroll--; }
     else if (!ctrl && n > 0 && (unsigned char)buf[0] >= 0x20 && buf[0] != 0x7F) {
-        if (!*input && !waiting_job) face_set(EMO_NEUTRAL);
+        if (!*input && !waiting_job) { answer[0] = 0; face_set(EMO_NEUTRAL); }
         append(input, sizeof input, buf, n);
     }
 }
@@ -391,7 +418,10 @@ static void paste(void) {
         return;
     if (fmt == 8) {
         if (screen == SCR_SETTINGS && editing) append(field(sel), field_size(sel), (char *)data, (int)n);
-        else if (screen == SCR_FACE) append(input, sizeof input, (char *)data, (int)n);
+        else if (screen == SCR_FACE) {
+            if (!*input && !waiting_job) answer[0] = 0;
+            append(input, sizeof input, (char *)data, (int)n);
+        }
     }
     XFree(data);
 }
@@ -401,7 +431,7 @@ static void on_signal(int s) { (void)s; quit = 1; }
 int main(int argc, char **argv) {
     if (argc > 1) {
         int v = !strcmp(argv[1], "--version");
-        puts(v ? "snowfox-yuki 1.0.0" : "usage: snowfox yuki [--version]\n  Offline AI companion. F2 settings, F11 fullscreen, Ctrl+Q quit.");
+        puts(v ? "snowfox-yuki 1.0.1" : "usage: snowfox yuki [--version]\n  Offline AI companion. F2 settings, F11 fullscreen, Ctrl+Q quit.");
         return 0;
     }
     setlocale(LC_ALL, "");
@@ -472,7 +502,9 @@ int main(int argc, char **argv) {
                     if (e.xbutton.x >= hits[i].x && e.xbutton.x <= hits[i].x + hits[i].w &&
                         e.xbutton.y >= hits[i].y && e.xbutton.y <= hits[i].y + hits[i].h) { click(hits[i].id); break; }
                 if (screen == SCR_FACE && awake) face_blink();
-            } else if (e.type == MotionNotify) { hover_x = e.xmotion.x; hover_y = e.xmotion.y; }
+            } else if (e.type == ButtonPress && e.xbutton.button == 4) scroll++;
+            else if (e.type == ButtonPress && e.xbutton.button == 5) { if (scroll) scroll--; }
+            else if (e.type == MotionNotify) { hover_x = e.xmotion.x; hover_y = e.xmotion.y; }
             else if (e.type == ConfigureNotify) {
                 W = e.xconfigure.width; H = e.xconfigure.height;
                 cairo_xlib_surface_set_size(xs, W, H);
@@ -507,14 +539,10 @@ int main(int argc, char **argv) {
         char note[256];
         if (screen == SCR_FACE && !waiting_job && actions_poll(note, sizeof note)) speak(note, EMO_SURPRISED);
 
-        /* typewriter and subtitle timeout */
-        size_t len = strlen(answer);
-        if (shown < len) shown += dt * 32;
-        else if (len && !waiting_job) {
-            if (!answer_done_at) answer_done_at = now_s;
-            else if (!show_full && now_s - answer_done_at > 9) { answer[0] = 0; face_set(EMO_NEUTRAL); }
-        }
-        if (awake && !*answer && !*input && !waiting_job && !music_playing() && now_s - last_input > 180)
+        if (resubmit && !waiting_job) { resubmit = 0; submit(); }
+
+        if (shown < strlen(answer)) shown += dt * 32;          /* typewriter */
+        if (awake && !*input && !waiting_job && !music_playing() && now_s - last_input > 180)
             face_set(EMO_SLEEP);
 
         cairo_surface_t *back = cairo_surface_create_similar(xs, CAIRO_CONTENT_COLOR, W, H);
