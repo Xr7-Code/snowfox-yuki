@@ -1,0 +1,3 @@
+CMD_NAME="yuki"
+DESCRIPTION="Offline AI companion with animated eyes (X11)"
+VERSION="1.0.0"
