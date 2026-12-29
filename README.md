@@ -33,7 +33,8 @@ In den Einstellungen (F2) **Sprache: An** wählen, speichern, **Weiter** klicken
 - Der Punkt unten links zeigt, dass das Mikrofon an ist (hell = hört zu).
 - Während Yuki spricht, wird das Mikrofon ignoriert.
 - Bei Musik über Lautsprecher klappt das Wakeword schlecht: Kopfhörer nutzen oder tippen.
-- Spracherkennung: whisper.cpp 1.9.1, Stimme: Piper (Thorsten). Alles offline.
+- Spracherkennung: whisper.cpp 1.9.1, Stimme wählbar: espeak-ng (künstlich, Standard) oder Piper (Thorsten). Alles offline.
+- Klappt das Wakeword nicht: `snowfox yuki --mic-test` (vorher Yuki schließen).
 
 ## Daten
 - Einstellungen inkl. API-Key: `~/.config/snowfox/yuki.conf` (Rechte 600, Klartext)

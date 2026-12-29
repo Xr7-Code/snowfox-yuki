@@ -12,7 +12,7 @@ BIN_DIR="${SNOWFOX_BIN_DIR:-/usr/local/bin}"
 
 PKGS=(build-essential pkg-config libx11-dev libcairo2-dev libpango1.0-dev
       libcurl4-openssl-dev libcjson-dev
-      ca-certificates libgomp1 libssl3 mpv pulseaudio-utils fonts-inter pkexec lxpolkit)
+      ca-certificates libgomp1 libssl3 mpv pulseaudio-utils espeak-ng fonts-inter pkexec lxpolkit)
 missing=()
 for p in "${PKGS[@]}"; do
     dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'ok installed' || missing+=("$p")

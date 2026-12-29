@@ -7,6 +7,7 @@
 #include <cairo-xlib.h>
 #include <curl/curl.h>
 #include <locale.h>
+#include <math.h>
 #include <pango/pangocairo.h>
 #include <poll.h>
 #include <signal.h>
@@ -19,7 +20,7 @@
 #include <unistd.h>
 
 enum { SCR_FACE, SCR_SETUP, SCR_SETTINGS };
-enum { R_MODE, R_MODEL, R_PROVIDER, R_URL, R_APIMODEL, R_KEY, R_CITY, R_VOICE, R_STT, R_WAKE, R_SAVE, R_COUNT };
+enum { R_MODE, R_MODEL, R_PROVIDER, R_URL, R_APIMODEL, R_KEY, R_CITY, R_VOICE, R_STT, R_WAKE, R_TTS, R_SAVE, R_COUNT };
 
 static Display *dpy;
 static Window win;
@@ -166,7 +167,11 @@ static void on_heard(const char *t) {
     if (screen != SCR_FACE || *input) return;         /* typing has priority */
     const char *cmd = wake_find(t, cfg.wake);
     if (!cmd) {
-        if (now_s > listen_until) return;             /* not meant for us */
+        if (now_s > listen_until) {                   /* not meant for us, but show it */
+            if (!waiting_job && *t)
+                snprintf(heard_line, sizeof heard_line, "gehört: „%.200s“ – ohne „%s“", t, cfg.wake);
+            return;
+        }
         cmd = t;
     }
     last_input = now_s;
@@ -296,7 +301,8 @@ static size_t field_size(int row) {
 }
 static void draw_settings(cairo_t *cr) {
     static const char *names[] = { "Modus", "Offline-Modell", "API-Anbieter", "API-URL", "API-Modell", "API-Key", "Wetter-Ort",
-                                   "Sprache", "Spracherkennung", "Wakeword" };
+                                   "Sprache", "Spracherkennung", "Wakeword", "Stimme" };
+    static const char *voices[] = { "Roboter (hell)", "Roboter (retro)", "Thorsten (männlich)" };
     text(cr, "Einstellungen", H * 0.04, 26, 1, 0);
     double step = (H * 0.80) / R_COUNT, bh = step * 0.78 > 46 ? 46 : step * 0.78;
     double bw = W * 0.86 > 720 ? 720 : W * 0.86, x = (W - bw) / 2, y = H * 0.13;
@@ -311,6 +317,7 @@ static void draw_settings(cairo_t *cr) {
             snprintf(v, sizeof v, "••••••••%s", l > 8 ? f + l - 4 : "");
         } else if (f) snprintf(v, sizeof v, "%s", f);
         else if (i == R_STT) snprintf(v, sizeof v, "%s", STT_MODELS[cfg.stt].name);
+        else if (i == R_TTS) snprintf(v, sizeof v, "%s", voices[cfg.tts]);
         if (i == R_VOICE) snprintf(v, sizeof v, "%s", cfg.voice ? "An (Wakeword + Stimme)" : "Aus");
         if (i == R_SAVE) snprintf(label, sizeof label, "Speichern und zurück");
         else snprintf(label, sizeof label, "%s:  %s%s", names[i], *v || (editing && i == sel) ? v : "—",
@@ -360,7 +367,8 @@ static void draw_face(cairo_t *cr, double dt) {
     if (voice_active()) {                             /* microphone indicator */
         double g = voice_hearing() || now_s < listen_until ? 1 : 0.25;
         cairo_set_source_rgb(cr, g, g, g);
-        cairo_arc(cr, 22, H - 22, voice_hearing() ? 8 : 5, 0, 6.2832);
+        double r = 4 + fmin(voice_level() / 400.0, 8);      /* grows with the mic level */
+        cairo_arc(cr, 22, H - 22, r, 0, 6.2832);
         cairo_fill(cr);
     }
     if (*heard_line && !*input) text(cr, heard_line, H * 0.545, 14, 0.45, 1);
@@ -373,15 +381,18 @@ static void draw_face(cairo_t *cr, double dt) {
 
 /* ---- input ---- */
 static void apply_settings(int old_api, int old_model);
-static int saved_api, saved_model, saved_voice, saved_stt;
+static int saved_api, saved_model, saved_voice, saved_stt, saved_tts;
 static void apply_settings(int old_api, int old_model) {
     if (!*cfg.wake) snprintf(cfg.wake, sizeof cfg.wake, "yuki");
     cfg_save();
     screen = SCR_FACE;
-    int voice_changed = saved_voice != cfg.voice || saved_stt != cfg.stt;
+    int voice_changed = saved_voice != cfg.voice || saved_stt != cfg.stt || saved_tts != cfg.tts;
+    int new_voice = saved_tts != cfg.tts;
+    saved_tts = cfg.tts;
     saved_voice = cfg.voice;
     saved_stt = cfg.stt;
     if (voice_changed && !setup_needed()) apply_voice();
+    if (new_voice && voice_active()) speak("So klinge ich jetzt.", EMO_HAPPY);
     if (old_api != cfg.use_api || old_model != cfg.model || (!cfg.use_api && !server_alive()) || setup_needed()) {
         chat_reset();
         cancel_job();
@@ -400,6 +411,7 @@ static void click(int id) {
         if (sel == R_MODE) cfg.use_api = !cfg.use_api;
         else if (sel == R_MODEL) cfg.model = (cfg.model + 1) % MODEL_COUNT;
         else if (sel == R_VOICE) cfg.voice = !cfg.voice;
+        else if (sel == R_TTS) cfg.tts = (cfg.tts + 1) % TTS_COUNT;
         else if (sel == R_STT) cfg.stt = (cfg.stt + 1) % STT_COUNT;
         else if (sel == R_PROVIDER) {
             cfg.provider = (cfg.provider + 1) % PROVIDER_COUNT;
@@ -502,10 +514,39 @@ static void paste(void) {
 
 static void on_signal(int s) { (void)s; quit = 1; }
 
+/* Terminal diagnosis: level, what was understood, whether the wake word matched. */
+static int mic_test(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    cfg_load();
+    cfg.voice = 1;
+    if (!voice_ready()) { puts("Sprache ist noch nicht eingerichtet: in Yuki F2 → Sprache: An → Speichern → Weiter."); return 1; }
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    mkdirs(data_dir());
+    printf("Mikrofon: ");
+    fflush(stdout);
+    if (system("pactl get-default-source")) puts("unbekannt");
+    voice_debug = 1;
+    if (voice_start()) { puts("Spracherkennung startet nicht."); return 1; }
+    printf("Sag „%s, wie spät ist es?“. Beenden mit Strg+C.\n", cfg.wake);
+    char t[1024];
+    while (!quit) {
+        if (voice_poll(t, sizeof t))
+            printf("Wakeword %s\n", wake_find(t, cfg.wake) ? "ERKANNT" : "nicht erkannt");
+        if (!voice_active()) { puts("\nKeine Aufnahme möglich (parec). Siehe: pactl list short sources"); break; }
+        usleep(50000);
+    }
+    voice_stop();
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--mic-test")) {
+        signal(SIGINT, on_signal);
+        return mic_test();
+    }
     if (argc > 1) {
         int v = !strcmp(argv[1], "--version");
-        puts(v ? "snowfox-yuki 1.1.0" : "usage: snowfox yuki [--version]\n  Offline AI companion. F2 settings, F4 talk, F11 fullscreen, Ctrl+Q quit.");
+        puts(v ? "snowfox-yuki 1.2.0" : "usage: snowfox yuki [--version|--mic-test]\n  Offline AI companion. F2 settings, F4 talk, F11 fullscreen, Ctrl+Q quit.");
         return 0;
     }
     setlocale(LC_ALL, "");
@@ -563,6 +604,7 @@ int main(int argc, char **argv) {
     saved_model = cfg.model;
     saved_voice = cfg.voice;
     saved_stt = cfg.stt;
+    saved_tts = cfg.tts;
 
     double prev = now_s;
     int prev_screen = screen;
@@ -591,7 +633,7 @@ int main(int argc, char **argv) {
         now_s = mono();
         double dt = now_s - prev;
         prev = now_s;
-        if (screen == SCR_SETTINGS && prev_screen == SCR_FACE) { saved_api = cfg.use_api; saved_model = cfg.model; saved_voice = cfg.voice; saved_stt = cfg.stt; }
+        if (screen == SCR_SETTINGS && prev_screen == SCR_FACE) { saved_api = cfg.use_api; saved_model = cfg.model; saved_voice = cfg.voice; saved_stt = cfg.stt; saved_tts = cfg.tts; }
         prev_screen = screen;
 
         if (loading && now_s > health_at) {

@@ -16,7 +16,9 @@ typedef struct {
     int  voice;              /* wake word + spoken answers */
     int  stt;                /* index into STT_MODELS */
     char wake[32];
+    int  tts;                /* TTS_* */
 } Config;
+enum { TTS_BRIGHT, TTS_RETRO, TTS_PIPER, TTS_COUNT };
 extern Config cfg;
 void cfg_load(void);
 int  cfg_save(void);
@@ -91,6 +93,8 @@ void voice_say(const char *s, size_t n);
 void voice_hush(void);
 int  voice_talking(void);
 int  voice_hearing(void);
+int  voice_level(void);
+extern int voice_debug;
 int  voice_poll(char *out, size_t n);
 const char *wake_find(const char *text, const char *wake);
 

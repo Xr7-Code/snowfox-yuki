@@ -36,6 +36,8 @@ static pid_t stt = -1, rec = -1, tts[2] = { -1, -1 };
 static atomic_int quit_voice, talking, hearing, broken;
 static char heard[1024];                /* last transcript, for the main thread */
 static char queue[8192];                /* text waiting to be spoken */
+int voice_debug;                        /* --mic-test: print what happens */
+static atomic_int level;                /* current microphone level */
 
 static double mono(void) {
     struct timespec t;
@@ -67,7 +69,19 @@ static void transcribe(const int16_t *pcm, size_t samples) {
     if (!wav) return;
 #define PUT(x, n) (memcpy(w, x, n), w += n)
     PUT("RIFF", 4); PUT(&riff, 4); PUT("WAVEfmt ", 8); PUT(&sixteen, 4); PUT(&one, 2); PUT(&one, 2);
-    PUT(&rate, 4); PUT(&bps, 4); PUT(&two, 2); PUT(&bits, 2); PUT("data", 4); PUT(&bytes, 4); PUT(pcm, bytes);
+    PUT(&rate, 4); PUT(&bps, 4); PUT(&two, 2); PUT(&bits, 2); PUT("data", 4); PUT(&bytes, 4);
+    /* amplify quiet microphones before recognition */
+    int peak = 1;
+    for (size_t i = 0; i < samples; i++)
+        if (abs(pcm[i]) > peak) peak = abs(pcm[i]);
+    double gain = 22000.0 / peak;
+    if (gain > 20) gain = 20;
+    if (gain < 1) gain = 1;
+    for (size_t i = 0; i < samples; i++) {
+        int16_t x = (int16_t)(pcm[i] * gain);
+        PUT(&x, 2);
+    }
+    double t0 = mono();
 
     CURL *c = curl_easy_init();
     if (!c) { free(wav); return; }
@@ -91,9 +105,13 @@ static void transcribe(const int16_t *pcm, size_t samples) {
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, aborted);
-    if (curl_easy_perform(c) == CURLE_OK && b.p) {
+    CURLcode rc = curl_easy_perform(c);
+    if (voice_debug && rc != CURLE_OK) printf("\nErkennung nicht erreichbar: %s\n", curl_easy_strerror(rc));
+    if (rc == CURLE_OK && b.p) {
         cJSON *j = cJSON_Parse(b.p);
         const char *t = cJSON_GetStringValue(cJSON_GetObjectItem(j, "text"));
+        if (voice_debug) printf("\n%.1f s Aufnahme, %.1f s Erkennung: \"%s\"\n",
+                                samples / (double)RATE, mono() - t0, t ? t : b.p);
         if (t && !atomic_load(&talking)) {
             while (*t == ' ' || *t == '\n') t++;
             pthread_mutex_lock(&lock);
@@ -110,14 +128,15 @@ static void transcribe(const int16_t *pcm, size_t samples) {
 }
 
 /* fork with stdin/stdout redirected (-1 keeps /dev/null); pipes are O_CLOEXEC */
-static pid_t child(char *const argv[], int in, int out, const char *libdir) {
+static pid_t child(char *const argv[], int in, int out, const char *libdir, const char *logfile) {
     pid_t p = fork();
     if (p == 0) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         int null = open("/dev/null", O_RDWR);
         dup2(in >= 0 ? in : null, 0);
         dup2(out >= 0 ? out : null, 1);
-        dup2(null, 2);
+        int err = logfile ? open(logfile, O_WRONLY | O_CREAT | O_TRUNC, 0600) : -1;
+        dup2(err >= 0 ? err : null, 2);
         if (libdir) setenv("LD_LIBRARY_PATH", libdir, 1);
         execvp(argv[0], argv);
         _exit(127);
@@ -130,14 +149,14 @@ static void *listen_thread(void *u) {
     int fd[2];
     if (pipe2(fd, O_CLOEXEC)) { atomic_store(&broken, 1); return NULL; }
     char *a[] = { "parec", "--raw", "--rate=16000", "--channels=1", "--format=s16le", "--latency-msec=30", NULL };
-    pid_t p = child(a, -1, fd[1], NULL);
+    pid_t p = child(a, -1, fd[1], NULL, NULL);
     pthread_mutex_lock(&lock);
     rec = p;
     pthread_mutex_unlock(&lock);
     close(fd[1]);
 
     static int16_t buf[MAXFR * FRAME], ring[PREROLL][FRAME], f[FRAME];
-    double floor_rms = 200, quiet_until = 0;
+    double floor_rms = 80, quiet_until = 0, shown = 0;
     int in_speech = 0, frames = 0, silent = 0, loud = 0, voiced = 0, r = 0;
     size_t have = 0;
     while (!atomic_load(&quit_voice)) {
@@ -155,7 +174,13 @@ static void *listen_thread(void *u) {
         double sum = 0;
         for (int i = 0; i < FRAME; i++) sum += (double)f[i] * f[i];
         double rms = sqrt(sum / FRAME);
-        int speech = rms > floor_rms * 2.8 && rms > 350;
+        int speech = rms > floor_rms * 2.2 && rms > 110;
+        atomic_store(&level, (int)rms);
+        if (voice_debug && mono() - shown > 0.25) {
+            shown = mono();
+            printf("\rPegel %5.0f  Schwelle %5.0f  %s   ", rms, fmax(floor_rms * 2.2, 110), in_speech ? "hört zu" : "wartet ");
+            fflush(stdout);
+        }
         if (!in_speech) {
             floor_rms += (rms - floor_rms) * (speech ? 0.005 : 0.05);
             memcpy(ring[r], f, sizeof f);
@@ -176,7 +201,7 @@ static void *listen_thread(void *u) {
             silent = speech ? 0 : silent + 1;
             voiced += speech;
             if (silent >= END_SIL || frames >= MAXFR) {
-                if (voiced >= 8) transcribe(buf, (size_t)frames * FRAME);
+                if (voiced >= 6) transcribe(buf, (size_t)frames * FRAME);
                 in_speech = loud = 0;
                 atomic_store(&hearing, 0);
                 memset(ring, 0, sizeof ring);
@@ -199,9 +224,13 @@ static void say_now(const char *text) {
     int in[2], audio[2];
     if (pipe2(in, O_CLOEXEC)) return;
     if (pipe2(audio, O_CLOEXEC)) { close(in[0]); close(in[1]); return; }
-    char *p[] = { bin, "--model", voice, "--output_raw", "--quiet", NULL };
+    char *piper[] = { bin, "--model", voice, "--output_raw", "--quiet", NULL };
+    /* espeak-ng: artificial on purpose; its short WAV header passes through paplay unheard */
+    char *bright[] = { "espeak-ng", "-v", "de+f3", "-s", "160", "-p", "70", "--stdin", "--stdout", NULL };
+    char *retro[]  = { "espeak-ng", "-v", "de+klatt4", "-s", "160", "-p", "75", "--stdin", "--stdout", NULL };
+    char **p = cfg.tts == TTS_PIPER ? piper : cfg.tts == TTS_RETRO ? retro : bright;
     char *q[] = { "paplay", "--raw", "--rate=22050", "--channels=1", "--format=s16le", NULL };
-    pid_t a = child(p, in[0], audio[1], NULL), b = child(q, audio[0], -1, NULL);
+    pid_t a = child(p, in[0], audio[1], NULL, NULL), b = child(q, audio[0], -1, NULL, NULL);
     pthread_mutex_lock(&lock);
     tts[0] = a;
     tts[1] = b;
@@ -225,7 +254,11 @@ static void *talk_thread(void *u) {
     char text[sizeof queue];
     pthread_mutex_lock(&lock);
     while (!atomic_load(&quit_voice)) {
-        if (!*queue) { pthread_cond_wait(&cond, &lock); continue; }
+        if (!*queue) {
+            atomic_store(&talking, 0);      /* also after a hush(): never stay deaf */
+            pthread_cond_wait(&cond, &lock);
+            continue;
+        }
         snprintf(text, sizeof text, "%s", queue);
         queue[0] = 0;
         atomic_store(&talking, 1);
@@ -266,6 +299,7 @@ void voice_hush(void) {
 }
 int voice_talking(void) { return atomic_load(&talking); }
 int voice_hearing(void) { return atomic_load(&hearing); }
+int voice_level(void)   { return atomic_load(&level); }
 int voice_active(void)  { return running && !atomic_load(&broken); }
 
 int voice_poll(char *out, size_t n) {
@@ -313,7 +347,9 @@ int voice_start(void) {
     /* -ac 768: analyse 15 s instead of 30 s, about twice as fast for short commands */
     char *argv[] = { bin, "-m", model, "--host", "127.0.0.1", "--port", ps, "-l", "de", "-t", threads,
                      "-ac", "768", "-bo", "1", "-nf", "-sns", "--prompt", "Hallo Yuki.", NULL };
-    stt = child(argv, -1, -1, dir);
+    char log[1200];
+    snprintf(log, sizeof log, "%s/stt.log", data_dir());
+    stt = child(argv, -1, -1, dir, log);
     if (stt < 0) return -1;
     atomic_store(&quit_voice, 0);
     atomic_store(&broken, 0);
@@ -343,6 +379,7 @@ static void sound(const char *w, size_t n, char *out, size_t cap) {
         unsigned char c = tolower((unsigned char)w[i]);
         if (c == 'j') c = 'y';
         if (c == 'c' && i + 1 < n && tolower((unsigned char)w[i + 1]) == 'k') continue;
+        if (c == 'h' && l && strchr("aeiouy", out[l - 1])) continue;
         if (!(isalpha(c) || c >= 0x80) || (l && out[l - 1] == (char)c)) continue;
         out[l++] = c;
     }

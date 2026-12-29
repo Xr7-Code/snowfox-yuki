@@ -56,7 +56,9 @@ int voice_ready(void) {
     char a[1200], b[1200], c[1200], d[1200], j[1300];
     stt_bin(a, sizeof a); piper_bin(b, sizeof b); stt_model(c, sizeof c); voice_path(d, sizeof d);
     snprintf(j, sizeof j, "%s.json", d);
-    return !access(a, X_OK) && !access(b, X_OK) && !access(c, R_OK) && !access(d, R_OK) && !access(j, R_OK);
+    if (access(a, X_OK) || access(c, R_OK)) return 0;
+    if (cfg.tts != TTS_PIPER) return !access("/usr/bin/espeak-ng", X_OK);
+    return !access(b, X_OK) && !access(d, R_OK) && !access(j, R_OK);
 }
 Setup setup = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
@@ -180,6 +182,14 @@ static const char *voice_setup(void) {
     if (engine("Lade Spracherkennung (whisper.cpp)", WHISPER_URL, WHISPER_SHA, bin)) return "Spracherkennung fehlgeschlagen.";
     stt_model(path, sizeof path);
     if (fetch("Lade Sprachmodell", STT_MODELS[cfg.stt].url, path, STT_MODELS[cfg.stt].sha256)) return "Download des Sprachmodells fehlgeschlagen.";
+    if (cfg.tts != TTS_PIPER) {
+        if (access("/usr/bin/espeak-ng", X_OK)) {
+            status("Passwortabfrage: Stimme (espeak-ng) installieren …", -1);
+            char *a[] = { "pkexec", "/usr/bin/apt-get", "install", "-y", "espeak-ng", NULL };
+            if (run(a)) return "espeak-ng wurde nicht installiert.";
+        }
+        return NULL;
+    }
     piper_bin(bin, sizeof bin);
     if (engine("Lade Stimme (Piper)", PIPER_URL, PIPER_SHA, bin)) return "Download von Piper fehlgeschlagen.";
     voice_path(path, sizeof path);

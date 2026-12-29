@@ -51,11 +51,13 @@ void cfg_load(void) {
         else if (!strcmp(line, "voice"))     cfg.voice = atoi(v) != 0;
         else if (!strcmp(line, "stt"))       cfg.stt = atoi(v);
         else if (!strcmp(line, "wake") && *v) set(cfg.wake, sizeof cfg.wake, v);
+        else if (!strcmp(line, "tts"))       cfg.tts = atoi(v);
         else if (!strcmp(line, "city"))      set(cfg.city, sizeof cfg.city, v);
     }
     fclose(f);
     if (cfg.model < 0 || cfg.model >= MODEL_COUNT) cfg.model = 1;
     if (cfg.stt < 0 || cfg.stt >= STT_COUNT) cfg.stt = 1;
+    if (cfg.tts < 0 || cfg.tts >= TTS_COUNT) cfg.tts = TTS_BRIGHT;
     if (cfg.provider < 0 || cfg.provider >= PROVIDER_COUNT) cfg.provider = 0;
 }
 
@@ -69,8 +71,8 @@ int cfg_save(void) {
     unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return -1;
-    dprintf(fd, "use_api=%d\nmodel=%d\nprovider=%d\napi_url=%s\napi_model=%s\napi_key=%s\ncity=%s\nvoice=%d\nstt=%d\nwake=%s\n",
-            cfg.use_api, cfg.model, cfg.provider, cfg.api_url, cfg.api_model, cfg.api_key, cfg.city, cfg.voice, cfg.stt, cfg.wake);
+    dprintf(fd, "use_api=%d\nmodel=%d\nprovider=%d\napi_url=%s\napi_model=%s\napi_key=%s\ncity=%s\nvoice=%d\nstt=%d\nwake=%s\ntts=%d\n",
+            cfg.use_api, cfg.model, cfg.provider, cfg.api_url, cfg.api_model, cfg.api_key, cfg.city, cfg.voice, cfg.stt, cfg.wake, cfg.tts);
     if (close(fd)) return -1;
     return rename(tmp, cfg_path());
 }
